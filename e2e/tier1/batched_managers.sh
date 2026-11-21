@@ -373,10 +373,10 @@ if not scripts:
 INSTALL = re.compile(r'(?<![\w-])(pacman\s+-S[a-z]*|apt-get\s+install|apt\s+install|dnf\s+install'
                      r'|yum\s+install|yay\s+-S[a-z]*|paru\s+-S[a-z]*|brew\s+install|flatpak\s+install'
                      r'|snap\s+install|rpm\s+(?:-i|--install)|choco\s+install|winget\s+install)(?=\s|$)')
-# Options whose next word is their value rather than a package: winget's --scope machine and --source
-# msstore in the Windows guide, apt's -o Dpkg::..., pacman's --overwrite. --id is not here, because
-# its value is the package.
-VALUE_OPTIONS = {'--scope', '--source', '-s', '--version', '-v', '--override', '--location',
+# Options whose next word is their value rather than a package: winget's --scope machine,
+# --installer-type nullsoft and --source msstore in the Windows guide, apt's -o Dpkg::..., pacman's
+# --overwrite. --id is not here, because its value is the package.
+VALUE_OPTIONS = {'--scope', '--installer-type', '--source', '-s', '--version', '-v', '--override', '--location',
                  '--architecture', '-o', '--overwrite', '--channel'}
 SEGMENT = re.compile(r'\|\||&&|;|\|')
 END_OF_ARGUMENTS = re.compile(r'\d*[<>]')

@@ -7,11 +7,12 @@
 #
 # Format: <package id> <scopes the newest manifest declares, sorted, comma separated> <machine type>
 #
-# The machine type is the installer type winget selects for --scope machine, or "-" when no
-# installer in the manifest serves a machine install. Every machine pin carries it as installer_type
-# in its mapping, and setup/windows/WindowsSoftware.ps1 runs winget elevated when it is msix,
-# msstore, portable or font, the types winget refuses to install machine-wide from a process that
-# is not elevated.
+# The machine type is the installer type winget selects for --scope machine when given the
+# mapping's installer_type as --installer-type, or with no --installer-type when the mapping names
+# none, and "-" when no installer in the manifest serves that install. Every machine pin carries it
+# as installer_type in its mapping, setup/windows/WindowsSoftware.ps1 passes that to winget as
+# --installer-type, and it runs winget elevated when the type is msix, msstore, portable or font,
+# the types winget refuses to install machine-wide from a process that is not elevated.
 #
 # tier1/winget_scope_pins.sh enforces this offline. tier2/resolve_packages.sh reads every winget
 # manifest again and fails when the live answer differs from this file, printing the lines to put
@@ -21,6 +22,11 @@
 # `winget show --exact --id <id> --scope machine` on winget v1.29.380 the same day. GitHub sweep run
 # 38107292439 lost Mirantis.Lens to an access violation while the mapping pinned no scope, the shape
 # Bruno.Bruno and Overwolf.CurseForge had already shown. See docs/regression_ledger.md.
+#
+# Read again for all 32 packages on 2026-11-21, and every line still held. Bitwarden.Bitwarden
+# 2026.11.0, published 2026-11-20, added three user-scope appx installers, so with no
+# --installer-type winget selects msix for it, which failed runs 44888888366 and 44888890545. Its
+# line keeps nullsoft because its mapping requests nullsoft, docs/regression_ledger.md 10.391.
 Anthropic.Claude none,user msix
 ArduinoSA.IDE.stable machine,none wix
 Bitwarden.Bitwarden machine,none,user nullsoft

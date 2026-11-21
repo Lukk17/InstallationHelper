@@ -2049,6 +2049,7 @@ Describe 'Install-WingetPackage asks about a machine-wide copy by scope and elev
 
     BeforeEach {
         $global:WingetCalls = [System.Collections.Generic.List[string]]::new()
+        $global:WingetInstallArguments = [System.Collections.Generic.List[string]]::new()
         $global:MachineCopy = $false
         $global:UserCopy = $false
         $global:InstallFailuresLeft = 0
@@ -2074,6 +2075,7 @@ Describe 'Install-WingetPackage asks about a machine-wide copy by scope and elev
                 }
                 return [PSCustomObject]@{ Output = ''; ExitCode = $(if ($found) { 0 } else { -1978335212 }); TimedOut = $false }
             }
+            $global:WingetInstallArguments.Add($Arguments -join ' ')
             if ($global:InstallFailuresLeft -gt 0) {
                 $global:InstallFailuresLeft--
                 return [PSCustomObject]@{ Output = 'Installer failed with exit code: 3221225477'; ExitCode = 1; TimedOut = $false }
@@ -2105,6 +2107,44 @@ Describe 'Install-WingetPackage asks about a machine-wide copy by scope and elev
 
         $r.Status | Should -Be 'installed'
         @($global:WingetCalls) | Should -Be @('bounded list machine', 'bounded list user', 'elevated install machine', 'bounded list')
+    }
+
+    It 'tells winget which installer type to install when the mapping names one, so Bitwarden''s user-scope appx is never picked over its machine nullsoft' {
+        $r = Install-WingetPackage -WingetPath 'winget' -PackageId 'Bitwarden.Bitwarden' -Scope 'machine' -InstallerType 'nullsoft' -RetryPauseSeconds 0
+
+        $r.Status | Should -Be 'installed'
+        @($global:WingetInstallArguments) | Should -Be @('install --exact --id Bitwarden.Bitwarden --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --scope machine --installer-type nullsoft')
+    }
+
+    It 'hands the installer type to the elevated child too, for the machine-wide portable' {
+        $r = Install-WingetPackage -WingetPath 'winget' -PackageId 'Syncthing.Syncthing' -Scope 'machine' -InstallerType 'portable' -RetryPauseSeconds 0
+
+        $r.Status | Should -Be 'installed'
+        @($global:WingetInstallArguments) | Should -Be @('install --exact --id Syncthing.Syncthing --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --scope machine --installer-type portable')
+        Should -Invoke Invoke-ElevatedWinget -Times 1 -Exactly -ParameterFilter { $Arguments[0] -eq 'install' -and $Arguments[-2] -eq '--installer-type' -and $Arguments[-1] -eq 'portable' }
+    }
+
+    It 'leaves the installer type to winget when the mapping names none' {
+        $r = Install-WingetPackage -WingetPath 'winget' -PackageId 'Google.Chrome' -RetryPauseSeconds 0
+        $global:UserCopy = $false
+        $userScoped = Install-WingetPackage -WingetPath 'winget' -PackageId 'Postman.Postman' -Scope 'user' -RetryPauseSeconds 0
+
+        $r.Status | Should -Be 'installed'
+        $userScoped.Status | Should -Be 'installed'
+        @($global:WingetInstallArguments) | Should -Be @(
+            'install --exact --id Google.Chrome --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity'
+            'install --exact --id Postman.Postman --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --scope user')
+    }
+
+    It 'accepts exactly the installer type names winget-cli v1.29.380 ConvertToInstallerTypeEnum accepts, and refuses any other before winget runs' {
+        $accepted = @((Get-Command Install-WingetPackage).Parameters['InstallerType'].Attributes |
+                Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] } |
+                ForEach-Object ValidValues | Where-Object { $_ } | Sort-Object)
+        $accepted | Should -Be @('appx', 'burn', 'exe', 'font', 'inno', 'msi', 'msix', 'msstore', 'nullsoft', 'portable', 'wix', 'zip')
+
+        { Install-WingetPackage -WingetPath 'winget' -PackageId 'Bitwarden.Bitwarden' -Scope 'machine' -InstallerType 'nsis' -RetryPauseSeconds 0 } |
+            Should -Throw -ExpectedMessage '*InstallerType*'
+        $global:WingetCalls.Count | Should -Be 0
     }
 
     It 'keeps a machine-scope installer that elevates itself in this process' {
@@ -2281,6 +2321,81 @@ Describe 'Install-WingetPackage asks about a machine-wide copy by scope and elev
         (Install-WingetPackage -WingetPath 'winget' -PackageId 'Discord.Discord' -Scope 'user').Status | Should -Be 'present'
         (Install-WingetPackage -WingetPath 'winget' -PackageId 'Google.Chrome').Status | Should -Be 'present'
         @($global:WingetCalls) | Should -Be @('bounded list', 'bounded list')
+    }
+}
+
+# GitHub runs 44888888366 and 44888890545 lost Bitwarden to exit -1978334957 once its manifest gained a
+# user-scope appx, because the mapping's installer_type never reached winget, docs/regression_ledger.md
+# 10.391. The software phase runs here over every winget mapping in the real vars/Windows.yaml that
+# names an installer_type, and each install it hands winget must carry that type.
+Describe 'Every winget mapping that names an installer_type installs with --installer-type' {
+
+    BeforeAll {
+        $mappings = Get-WindowsSoftwareMapping -WindowsMappingPath (Join-Path $script:AnsibleDir 'vars\Windows.yaml')
+        $script:Typed = @{}
+        foreach ($key in $mappings.Keys) {
+            if ($mappings[$key].Manager -eq 'winget' -and $mappings[$key].InstallerType) {
+                $script:Typed[$key] = $mappings[$key]
+            }
+        }
+    }
+
+    BeforeEach {
+        $global:TypedInstalls = [System.Collections.Generic.List[string]]::new()
+        $global:TypedListed = [System.Collections.Generic.HashSet[string]]::new()
+        Mock Start-Sleep { }
+        Mock Write-Host { }
+        Mock Test-IsAdministrator { $false }
+        Mock Get-WingetPath { 'winget' }
+        Mock Get-WindowsMachineFact { [PSCustomObject]@{ InstallationType = 'Client'; IsElevated = $false; NvidiaAdapters = @() } }
+        Mock Invoke-SyncthingUserSetup { @() }
+
+        function global:Invoke-TypedWingetAnswer {
+            param([string[]] $Arguments)
+            if ($Arguments[0] -notin @('list', 'install')) {
+                return [PSCustomObject]@{ Output = ''; ExitCode = 0; TimedOut = $false }
+            }
+            $id = $Arguments[[array]::IndexOf($Arguments, '--id') + 1]
+            if ($Arguments[0] -eq 'list') {
+                return [PSCustomObject]@{ Output = ''; ExitCode = $(if ($global:TypedListed.Contains($id)) { 0 } else { -1978335212 }); TimedOut = $false }
+            }
+            $global:TypedInstalls.Add($Arguments -join ' ')
+            [void]$global:TypedListed.Add($id)
+            return [PSCustomObject]@{ Output = 'Successfully installed'; ExitCode = 0; TimedOut = $false }
+        }
+        Mock Invoke-BoundedWinget { Invoke-TypedWingetAnswer -Arguments $Arguments }
+        Mock Invoke-ElevatedWinget { Invoke-TypedWingetAnswer -Arguments $Arguments }
+    }
+
+    AfterAll {
+        Remove-Variable -Name TypedInstalls, TypedListed -Scope Global -ErrorAction SilentlyContinue
+    }
+
+    It 'finds winget mappings that name an installer_type in the real mapping file, so the check below examines something' {
+        $script:Typed.Count | Should -BeGreaterThan 0
+    }
+
+    It 'hands winget install the installer_type of every such mapping, right after its scope' {
+        $override = @{}
+        foreach ($key in $script:Typed.Keys) { $override["install_$key"] = $true }
+
+        $null = Invoke-WindowsSoftwareInstall -AnsibleDir $script:AnsibleDir -OnlyKeys @($script:Typed.Keys) -ToggleOverride $override
+
+        $wrong = foreach ($key in ($script:Typed.Keys | Sort-Object)) {
+            $mapping = $script:Typed[$key]
+            $installs = @($global:TypedInstalls | Where-Object { $_.Contains(" --id $($mapping.Package) ") })
+            if ($installs.Count -eq 0) {
+                "$key ($($mapping.Package)) was never installed"
+                continue
+            }
+            foreach ($command in $installs) {
+                if (-not $command.EndsWith(" --scope $($mapping.Scope) --installer-type $($mapping.InstallerType)")) {
+                    "$key ($($mapping.Package)) installs with '$command', not --installer-type $($mapping.InstallerType)"
+                }
+            }
+        }
+
+        @($wrong) | Should -BeNullOrEmpty
     }
 }
 
@@ -4234,6 +4349,14 @@ function choco { $global:ManualCalls.Add("choco $($args -join ' ')"); if ($args[
 
         $code | Should -Be 0
         @($global:ManualCalls) | Should -Be @("winget install --exact --id Git.Git --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --scope machine", 'winget list --exact --id Git.Git --accept-source-agreements')
+    }
+
+    It 'tells winget the installer type a package names, as the wizard does, and none for a package that names none' {
+        $code = & ([scriptblock]::Create((Get-InstallExpression @{ Manager = 'winget'; Id = 'Bitwarden.Bitwarden'; Scope = 'machine'; InstallerType = 'nullsoft' })))
+
+        $code | Should -Be 0
+        $global:ManualCalls[0] | Should -Be 'winget install --exact --id Bitwarden.Bitwarden --source winget --silent --accept-source-agreements --accept-package-agreements --disable-interactivity --scope machine --installer-type nullsoft'
+        @(Get-WingetArgument @{ Manager = 'winget'; Id = 'Postman.Postman'; Scope = 'user' }) | Should -Not -Contain '--installer-type'
     }
 
     It 'waits, updates the package source, then installs a winget package again after a failure' {

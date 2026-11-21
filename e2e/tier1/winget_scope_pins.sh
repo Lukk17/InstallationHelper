@@ -26,7 +26,11 @@
 #      mapping carries one. setup/windows/WindowsSoftware.ps1 decides from it whether winget has to
 #      run elevated, so a missing or stale type is a machine install that dies on
 #      APPINSTALLER_CLI_ERROR_COMMAND_REQUIRES_ADMIN on a real machine, or a consent prompt nobody
-#      needed.
+#      needed;
+#   6. the tier 2 model that keeps the list true selects an installer the way winget does for
+#      --scope machine: a user-scope msix or appx wins over a machine installer when no type is
+#      requested, and a requested --installer-type is a hard filter. It runs offline against a
+#      stand-in gh and two manifest fixtures, docs/regression_ledger.md 10.392.
 
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 
@@ -139,5 +143,112 @@ else
     [[ ${#mistyped[@]} -gt 0 ]] && fail "machine pins whose installer_type is not the one winget selects" "$(printf '%s | ' "${mistyped[@]}")"
     [[ ${#stray[@]} -gt 0 ]] && fail "installer_type on a mapping that is not pinned to machine, where nothing reads it" "${stray[*]}"
 fi
+
+RESOLVE_PACKAGES="${E2E_ROOT}/tier2/resolve_packages.sh"
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+mkdir -p "${work}/bin" "${work}/vars" "${work}/manifests" "${work}/repo/e2e/tier1" "${work}/repo/setup"
+ln -s "${REPO_ROOT}/setup/pinned_values" "${work}/repo/setup/pinned_values"
+
+cat > "${work}/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ "${1:-}" == "auth" ]] && exit 0
+for arg in "$@"; do
+    case "${arg}" in
+        *.installer.yaml)
+            id="${arg##*/}"
+            cat "${STUB_MANIFESTS}/${id%.installer.yaml}.yaml"
+            exit 0
+            ;;
+    esac
+done
+printf '1.0.0\n'
+STUB
+chmod +x "${work}/bin/gh"
+
+# Bitwarden.Bitwarden 2026.11.0 as winget-pkgs published it on 2026-11-20, every key but the four
+# the model reads left out: nullsoft user, nullsoft machine and an unscoped portable per
+# architecture, and the three user-scope appx installers that broke runs 44888888366 and 44888890545.
+{
+    printf 'PackageIdentifier: Bitwarden.Bitwarden\nPackageVersion: 2026.11.0\nInstallers:\n'
+    for arch in x86 x64 arm64; do
+        printf -- '- Architecture: %s\n  InstallerType: nullsoft\n  Scope: user\n' "${arch}"
+        printf -- '- Architecture: %s\n  InstallerType: nullsoft\n  Scope: machine\n' "${arch}"
+        printf -- '- Architecture: %s\n  InstallerType: portable\n' "${arch}"
+    done
+    for arch in x86 x64 arm64; do
+        printf -- '- Architecture: %s\n  InstallerType: appx\n  Scope: user\n' "${arch}"
+    done
+    printf 'ManifestType: installer\nManifestVersion: 1.10.0\n'
+} > "${work}/manifests/Bitwarden.Bitwarden.yaml"
+
+# A made-up manifest where the type order and the scope preference disagree: a machine wix, which
+# the type order ranks first, and a portable that declares Scope: user, which the scope preference
+# ranks first.
+cat > "${work}/manifests/Vendor.Tool.yaml" <<'MANIFEST'
+PackageIdentifier: Vendor.Tool
+PackageVersion: 1.0.0
+Installers:
+- Architecture: x64
+  InstallerType: wix
+  Scope: machine
+- Architecture: x64
+  InstallerType: portable
+  Scope: user
+ManifestType: installer
+ManifestVersion: 1.10.0
+MANIFEST
+
+# run_scope_case <mapping line> <expected list line>  ->  the output of the tier 2 check_winget_scopes
+run_scope_case() {
+    printf 'software_mapping:\n%s\n' "$1" > "${work}/vars/Windows.yaml"
+    printf '%s\n' "$2" > "${work}/repo/e2e/tier1/winget_scoped_packages.txt"
+    (
+        export PATH="${work}/bin:${PATH}" STUB_MANIFESTS="${work}/manifests"
+        # shellcheck source=../tier2/resolve_packages.sh
+        source "${RESOLVE_PACKAGES}"
+        # shellcheck disable=SC2034  # read by check_winget_scopes, sourced above
+        VARS_DIR="${work}/vars"
+        # shellcheck disable=SC2034  # read by check_winget_scopes, sourced above
+        REPO_ROOT="${work}/repo"
+        check_winget_scopes
+    ) 2>&1 || true
+}
+
+# expect_scope_case <description> <mapping line> <expected list line>
+expect_scope_case() {
+    local out
+    out="$(run_scope_case "$2" "$3")"
+    if [[ "${out}" == *"PASS winget scopes: the 1 packages"* ]]; then
+        pass "$1"
+    else
+        fail "$1" "wanted the live line ${3@Q}, got: $(tr '\n' ' ' <<<"${out}")"
+    fi
+}
+
+resolved_gh="$(PATH="${work}/bin:${PATH}" command -v gh)"
+if [[ "${resolved_gh}" == "${work}/bin/gh" ]]; then
+    pass "the stand-in gh is the one the tier 2 check resolves, so no case below reaches GitHub"
+else
+    fail "the stand-in gh is the one the tier 2 check resolves, so no case below reaches GitHub" "gh resolves to ${resolved_gh:-nothing}"
+    finish "winget scope pins"
+fi
+
+expect_scope_case "the tier 2 model selects Bitwarden's machine nullsoft when the mapping requests --installer-type nullsoft" \
+    '  bitwarden: { manager: "winget", package: "Bitwarden.Bitwarden", scope: "machine", installer_type: "nullsoft" }' \
+    "Bitwarden.Bitwarden machine,none,user nullsoft"
+expect_scope_case "the tier 2 model selects Bitwarden's user appx for --scope machine when no type is requested, as winget did in runs 44888888366 and 44888890545" \
+    '  bitwarden: { manager: "winget", package: "Bitwarden.Bitwarden", scope: "machine" }' \
+    "Bitwarden.Bitwarden machine,none,user msix"
+expect_scope_case "the tier 2 model ranks a user-scope portable over a machine wix when no type is requested, because the scope preference comes before the type order" \
+    '  tool: { manager: "winget", package: "Vendor.Tool", scope: "machine" }' \
+    "Vendor.Tool machine,user portable"
+expect_scope_case "the tier 2 model keeps the machine wix when the mapping requests --installer-type wix" \
+    '  tool: { manager: "winget", package: "Vendor.Tool", scope: "machine", installer_type: "wix" }' \
+    "Vendor.Tool machine,user wix"
+expect_scope_case "the tier 2 model reports no installer when the requested type is one the manifest lacks" \
+    '  tool: { manager: "winget", package: "Vendor.Tool", scope: "machine", installer_type: "burn" }' \
+    "Vendor.Tool machine,user -"
 
 finish "winget scope pins"

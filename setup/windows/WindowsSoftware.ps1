@@ -60,9 +60,9 @@ $script:PrerequisiteLinePattern = '^\s{2}(?<toggle>[a-z0-9_]+):\s*\{\s*needs:\s*
 # installers for one package and the client picks by scope: Bruno ships a per-user nullsoft
 # installer and a machine-scope MSI, and the per-user one dies with an access violation when the
 # wizard runs elevated, which is how every Windows cell of 2026-08-22 lost it.
-# installer_type follows scope, and only a machine pin carries it: the installer type winget selects
-# for --scope machine, which decides whether winget itself has to run elevated, see
-# Test-WingetElevationRequired.
+# installer_type follows scope, and only a machine pin carries it: the installer type winget is told
+# to install with --installer-type, which also decides whether winget itself has to run elevated, see
+# Install-WingetPackage and Test-WingetElevationRequired.
 # version follows installer_type, and only Chocolatey reads it: the exact version choco installs, see
 # Install-ChocolateyPackage. Get-WindowsSoftwareMapping refuses it on any other manager.
 $script:MappingLinePattern = '^\s{2}(?<key>[a-z0-9_]+):\s*\{\s*manager:\s*"(?<manager>[a-z_]+)"\s*,\s*package:\s*"(?<package>[^"]*)"\s*(,\s*source:\s*"(?<source>[a-z]+)"\s*)?(,\s*scope:\s*"(?<scope>[a-z]+)"\s*)?(,\s*installer_type:\s*"(?<installertype>[a-z]+)"\s*)?(,\s*version:\s*"(?<version>[^"]+)"\s*)?(,\s*client_only:\s*(?<clientonly>true|false)\s*)?(,\s*user_context:\s*(?<usercontext>true|false)\s*)?(,\s*requires_nvidia_gpu:\s*(?<nvidia>true|false)\s*)?(,\s*verify_path:\s*"(?<verifypath>[^"]*)"\s*)?\}'
@@ -1366,8 +1366,10 @@ function Install-WingetPackage {
         # only allowed for a package whose manifest offers no choice of scope, enforced by
         # e2e/tier1/winget_scope_pins.sh.
         [ValidateSet('', 'machine', 'user')] [string] $Scope = '',
-        # The mapping's installer_type, the type winget selects for --scope machine. Read only to
-        # decide whether winget has to run elevated, see Test-WingetElevationRequired.
+        # The mapping's installer_type, passed through to winget as --installer-type when the mapping
+        # names one, and the type that decides whether winget has to run elevated, see
+        # Test-WingetElevationRequired. The set is every name winget's --installer-type accepts.
+        [ValidateSet('', 'appx', 'burn', 'exe', 'font', 'inno', 'msi', 'msix', 'msstore', 'nullsoft', 'portable', 'wix', 'zip')]
         [string] $InstallerType = '',
         [ValidateRange(30, 7200)] [int] $TimeoutSeconds = 900,
         # The mapping's verify_path, which decides whether the package is installed. See Get-WingetInstallVerdict.
@@ -1424,6 +1426,7 @@ function Install-WingetPackage {
         'install', '--exact', '--id', $PackageId, '--source', $Source, '--silent',
         '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
     if ($Scope) { $arguments += @('--scope', $Scope) }
+    if ($InstallerType) { $arguments += @('--installer-type', $InstallerType) }
     # A timeout is never retried. The deadline exists to stop a hang, and spending it again on one
     # package is the opposite of what it is for. An elevated child that never ran winget is not
     # retried either: there is no flaky installer to give a second chance, and after a refused prompt

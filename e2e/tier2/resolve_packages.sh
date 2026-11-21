@@ -392,7 +392,9 @@ check_winget_downloads() {
 # declare more than one distinct scope, counting an installer that declares none as "none", or when
 # its mapping pins a scope. The first two are the shape Bruno.Bruno, Overwolf.CurseForge and
 # Mirantis.Lens failed with in the elevated wizard. Each line also carries the installer type winget
-# selects for --scope machine, which is what decides whether the wizard has to run winget elevated.
+# selects for --scope machine when given the mapping's installer_type as --installer-type, or with
+# no --installer-type when the mapping names none, which is what decides whether the wizard has to
+# run winget elevated. How the selection is modelled is in e2e/testing/20-package-name-resolution-test.md.
 #
 # Read through gh rather than winget, because `winget show` prints no scope at all, measured with
 # winget v1.29.380 on 2026-10-11: Mirantis.Lens shows the same nullsoft URL with no scope, with
@@ -427,6 +429,13 @@ check_winget_scopes() {
         [[ -n "${id}" ]] && pinned["${id}"]=1
     done < <(sed -nE 's/^  [a-z0-9_]+: \{[[:space:]]*manager:[[:space:]]*"winget"[[:space:]]*,[[:space:]]*package:[[:space:]]*"([^"]+)"[[:space:]]*(,[[:space:]]*source:[[:space:]]*"[a-z]+"[[:space:]]*)?,[[:space:]]*scope:[[:space:]]*"[a-z]+".*/\1/p' \
                  "${VARS_DIR}/Windows.yaml" | tr -d '\r')
+    # The installer_type each winget mapping names, which the wizard hands winget as --installer-type.
+    local -A requested=()
+    local kind
+    while read -r id kind; do
+        [[ -n "${id}" ]] && requested["${id}"]="${kind}"
+    done < <(sed -nE 's/^  [a-z0-9_]+: \{[[:space:]]*manager:[[:space:]]*"winget"[[:space:]]*,[[:space:]]*package:[[:space:]]*"([^"]+)".*,[[:space:]]*installer_type:[[:space:]]*"([a-z]+)".*/\1 \2/p' \
+                 "${VARS_DIR}/Windows.yaml" | tr -d '\r')
     dim "reading the newest installer manifest of every winget id from microsoft/winget-pkgs"
 
     for id in "${pkgs[@]}"; do
@@ -448,14 +457,9 @@ check_winget_scopes() {
         fi
 
         # Prints the scopes the manifest declares and the installer type winget selects for
-        # --scope machine, "-" when none applies. The selection follows winget-cli v1.29.380,
-        # src/AppInstallerCommonCore/Manifest/ManifestComparator.cpp: an installer applies to a
-        # required scope when it declares that scope or its effective type ignores the manifest's
-        # scope (msix, msstore, portable, font, DoesInstallerTypeIgnoreScopeFromManifest), then the
-        # architecture, then the default type precedence. The effective type of a zip is its nested
-        # type, and appx is msix, both as winget reads them. Checked against `winget show --scope
-        # machine` with winget v1.29.380 for all 21 machine pins on 2026-10-11, which agreed on
-        # every one.
+        # --scope machine with the requested --installer-type, the first argument, "-" when no
+        # installer applies. The model and the winget-cli lines it follows are in
+        # e2e/testing/20-package-name-resolution-test.md.
         scopes="$("${python}" -c '
 import re, sys
 root = {}
@@ -492,19 +496,55 @@ if not installers:
     sys.exit(0)
 def get(i, key):
     return i.get(key) or root.get(key) or ""
+def kind(name):
+    return "msix" if name == "appx" else name
 def effective(i):
-    kind = get(i, "nested") if get(i, "type") == "zip" else get(i, "type")
-    return "msix" if kind == "appx" else kind
-scope_agnostic = {"msix", "msstore", "portable", "font"}
+    return kind(get(i, "nested") if get(i, "type") == "zip" else get(i, "type"))
+requested = kind(sys.argv[1].lower()) if len(sys.argv) > 1 else ""
+ignores_scope = {"msix", "msstore", "portable", "font"}
 arch_rank = {"x64": 0, "neutral": 1, "x86": 2}
-type_rank = ["msstore", "msix", "msi", "wix", "burn", "nullsoft", "inno", "exe", "portable"]
+type_order = ["msstore", "msix", "msi", "wix", "burn", "nullsoft", "inno", "exe", "portable"]
+STRONG, WEAK, NONE = 2, 1, 0
+def scope_better(a, b):
+    first, second = get(a, "scope"), get(b, "scope")
+    if first == "user" and second != "user":
+        return WEAK if second == "" else STRONG
+    return NONE
+def arch_better(a, b):
+    if arch_rank[get(a, "arch")] < arch_rank[get(b, "arch")]:
+        return STRONG if get(a, "arch") == "x64" else WEAK
+    return NONE
+def type_better(a, b):
+    first, second = effective(a), effective(b)
+    if requested or first not in type_order:
+        return NONE
+    if second not in type_order or type_order.index(first) < type_order.index(second):
+        return WEAK
+    return NONE
+def first_better(a, b):
+    weak = None
+    for compare in (scope_better, arch_better, type_better):
+        forward, reverse = compare(a, b), compare(b, a)
+        if forward == STRONG:
+            return True
+        if reverse == STRONG:
+            return False
+        if weak is None and forward == WEAK:
+            weak = True
+        elif weak is None and reverse == WEAK:
+            weak = False
+    return bool(weak)
+def applicable(i):
+    return ((get(i, "scope") == "machine" or effective(i) in ignores_scope)
+            and get(i, "arch") in arch_rank
+            and (not requested or requested in (effective(i), kind(get(i, "type")))))
 declared = sorted({get(i, "scope") or "none" for i in installers})
-machine = [i for i in installers
-           if (get(i, "scope") == "machine" or effective(i) in scope_agnostic) and get(i, "arch") in arch_rank]
-machine.sort(key=lambda i: (arch_rank[get(i, "arch")],
-                            type_rank.index(effective(i)) if effective(i) in type_rank else len(type_rank)))
-print(",".join(declared), effective(machine[0]) if machine else "-")
-' <<<"${manifest}" | tr -d '\r')" || scopes="UNPARSED"
+best = None
+for i in installers:
+    if applicable(i) and (best is None or first_better(i, best)):
+        best = i
+print(",".join(declared), effective(best) if best else "-")
+' "${requested[${id}]:-}" <<<"${manifest}" | tr -d '\r')" || scopes="UNPARSED"
 
         if [[ "${scopes}" == "UNPARSED" || -z "${scopes}" ]]; then
             unread+=("${id}")

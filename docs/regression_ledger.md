@@ -10393,3 +10393,59 @@ How it was proven: the session's own record of every command.
 Fix: none needed on the machine. The rest of the output was read with the Read tool.
 
 Mechanical check: none can stop a command typed on the host.
+
+#### 10.391 The wizard never handed winget a mapping's installer_type, so Bitwarden's new user-scope appx won over its machine nullsoft and the Windows runners refused it
+
+Status: latent since the machine pins gained `installer_type` on 2026-10-11, the date the header of [setup/ansible/vars/Windows.yaml](../setup/ansible/vars/Windows.yaml) and [e2e/tier1/winget_scoped_packages.txt](../e2e/tier1/winget_scoped_packages.txt) give it. It broke when winget-pkgs published Bitwarden.Bitwarden 2026.11.0 on 2026-11-20, and it is fixed by this change. Proven by Pester and tier 1 in the gate image. No Windows run has run the fix, and the run it owes is named under Fix.
+
+Cause: [setup/windows/WindowsSoftware.ps1](../setup/windows/WindowsSoftware.ps1) read `installer_type` into the `-InstallerType` parameter of `Install-WingetPackage` and used it only in `Test-WingetElevationRequired`, so `winget install --scope machine` chose the installer itself, and winget-cli v1.29.380 prefers user scope even then. `InstallScopePreference` defaults to user, `src/AppInstallerCommonCore/Public/winget/UserSettings.h` line 203. An msix, and an appx is one, ignores the manifest's scope, `DoesInstallerTypeIgnoreScopeFromManifest` in `src/AppInstallerCommonCore/Manifest/ManifestCommon.cpp` lines 940 to 946, so a user appx still applies under `--scope machine`, `ScopeComparator::IsApplicable` in `src/AppInstallerCommonCore/Manifest/ManifestComparator.cpp` lines 488 to 504. The scope comparator runs before the type order, lines 766 to 779, and ranks a user installer strongly over a machine one, lines 515 to 524. Bitwarden.Bitwarden 2026.11.0 carries three appx installers with `Scope: user` beside a user nullsoft, a machine nullsoft and an unscoped portable for each of x86, x64 and arm64, so winget chose the x64 appx. [docs/manual/windows/install.ps1](manual/windows/install.ps1) and [docs/manual/windows/windows_manual_install.md](manual/windows/windows_manual_install.md) had the same gap, with no `--installer-type` in any command.
+
+Effect: GitHub runs 44888888366 and 44888890545 at commit dab94cc failed the Windows default apps and Windows all apps jobs only on `[!] bitwarden (Bitwarden.Bitwarden) via winget: exit -1978334957 ... The current system configuration does not support the installation of this package.` -1978334957 is 0x8A150113, `APPINSTALLER_CLI_ERROR_INSTALL_SYSTEM_NOT_SUPPORTED`, the same refusal the Windows Server runner gave the msix of Slack and Claude in sweep 38130934506, row "Machine-wide msix for Slack and Claude Desktop on a client edition" of [e2e/manual_test_matrix.md](../e2e/manual_test_matrix.md). The last run that passed was 43652127529 on 2026-11-15, before the manifest changed. The error text and the run ids are as the brief of this change quoted them. The run logs were not read in this change. Inferred, not verified: a real Windows machine running setup.ps1 at bcb84ef makes the same selection, so it gets Bitwarden's per-user appx where the mapping asks for the machine-wide nullsoft, or the same refusal on an edition that does not take the appx. Of the 22 machine pins read on 2026-11-21, Bitwarden is the only one whose manifest has a user-scope installer of a type that ignores scope, so it is the only package whose selection had changed, and any manifest can gain one later.
+
+How it was proven: the winget-cli v1.29.380 source, read through `gh api` on 2026-11-21. `--installer-type` is `Execution::Args::Type::InstallerType`, `src/AppInstallerCLICore/Argument.cpp` line 83, registered for install in `src/AppInstallerCLICore/Commands/InstallCommand.cpp` line 36. Its value goes through `ConvertToInstallerTypeEnum`, `ManifestCommon.cpp` lines 120 to 167, which accepts inno, wix, msi, nullsoft, zip, appx (as msix), msix, exe, burn, msstore, portable and font, and an unknown value is refused, `src/AppInstallerCLICore/Command.cpp` lines 791 to 796. `src/AppInstallerCLICore/Workflows/WorkflowBase.cpp` lines 685 to 688 hand it on as `RequestedInstallerType`, and `InstallerTypeComparator` makes it the one allowed type, `ManifestComparator.cpp` lines 223 to 226 and 268 to 285, so with `--installer-type nullsoft` the appx no longer applies. The six types the mappings use, exe, inno, burn, nullsoft, wix and portable, are all accepted. The newest installer manifest of all 32 packages in winget_scoped_packages.txt was read with `gh api` GET on 2026-11-21: every one of the 22 machine pins still offers its pinned type at machine scope, and every line of the list still holds under the model of 10.392, so no mapping and no list line changed. Bitwarden's line keeps nullsoft because its mapping requests nullsoft. In the gate image, against HEAD `bcb84ef` with only the new tests and checks laid over it, `windows_pester` failed 5 of 417 tests: the Bitwarden nullsoft arguments, the Syncthing portable arguments through the elevated child, the accepted type names, the install.ps1 arguments, and the Describe that runs the software phase over the real mapping file, which named all 22 mappings in 25 install commands, KiCad's four attempts among them because its `verify_path` file is absent in the test and a failed verification is retried. `manual_windows_install` failed 3 of 9 and named all 22 commands. The fixed tree passed both, Pester with 409 passed, 0 failed, 5 skipped and the 3 Slow and Network tests not run, and `manual_windows_install` 9 of 9.
+
+Fix: `Install-WingetPackage` adds `--installer-type <type>` right after `--scope` whenever the mapping names a type, and its `-InstallerType` parameter accepts exactly the twelve names winget accepts, so a misspelled type stops before winget runs. `Get-WingetArgument` in docs/manual/windows/install.ps1 does the same, the 22 machine-pin commands of docs/manual/windows/windows_manual_install.md carry the flag, and [setup/software.md](../setup/software.md), the Windows.yaml header and Bitwarden comment, the header of winget_scoped_packages.txt, [e2e/README_E2E.md](../e2e/README_E2E.md) and items 18, 49 and 51 of [e2e/testing/10-wizard-toggle-parse-test.md](../e2e/testing/10-wizard-toggle-parse-test.md) say so. The runs this owes are the ones that failed, the stage 3 Windows jobs of `gh workflow run e2e-matrix.yml -f start_from_stage=stage-3`, or one Windows default set through `gh workflow run e2e-manual.yaml -f target_platform=windows -f software_mode=defaults`, where Bitwarden must report installed.
+
+Mechanical check: the Pester Describe `Every winget mapping that names an installer_type installs with --installer-type` and the new tests of `Install-WingetPackage` and install.ps1 in [e2e/tier1/windows/WindowsSoftware.Tests.ps1](../e2e/tier1/windows/WindowsSoftware.Tests.ps1), run by `windows_pester`, and [e2e/tier1/manual_windows_install.sh](../e2e/tier1/manual_windows_install.sh), which now requires `--installer-type` in the page's exact command of a mapping that names one. Both proven red and green as above.
+
+#### 10.392 The tier 2 model of winget's selection ignored the scope preference and the requested installer type
+
+Status: dates from the model `check_winget_scopes` gained on 2026-10-11, and fixed by this change. Proven offline in the gate image. Tier 2 itself was not run in this change, because it needs the network and a lent GitHub token.
+
+Cause: `check_winget_scopes` in [e2e/tier2/resolve_packages.sh](../e2e/tier2/resolve_packages.sh) sorted the installers that apply to `--scope machine` by architecture and then by winget's type order, never compared their scope, and asked for no installer type, while winget compares scope first with user preferred, then architecture, then type, and filters on a requested `--installer-type`. The source lines are in [e2e/testing/20-package-name-resolution-test.md](../e2e/testing/20-package-name-resolution-test.md). It agreed with `winget show --scope machine` for all 21 machine pins on 2026-10-11 only because no manifest then had a user-scope installer of a type that ignores scope.
+
+Effect: for Bitwarden.Bitwarden 2026.11.0 the old model gives msix, so tier 2 would have failed and told the reader to give the mapping the installer_type its line names, msix, which is the appx the runners refuse. For a manifest with a machine wix beside a portable that declares `Scope: user`, it gives wix where winget picks the portable.
+
+How it was proven: in the gate image, against HEAD `bcb84ef` with only the new [e2e/tier1/winget_scope_pins.sh](../e2e/tier1/winget_scope_pins.sh) laid over it, 3 of 12 failed: the old model gave `Bitwarden.Bitwarden machine,none,user msix` where the requested nullsoft was wanted, and `Vendor.Tool machine,user wix` for both the unrequested case and the requested burn. The fixed tree passed 12 of 12.
+
+Fix: the model reads each mapping's `installer_type` and passes it as the requested type, keeps only the installers that declare machine scope or ignore scope, are x64, neutral or x86, and match a requested type by effective or base type, and then keeps the best one by winget's pairwise comparison of scope, architecture and type. The run it owes is `bash e2e/run.sh --tier 2 --only resolve_packages`, with the network and an authenticated `gh`.
+
+Mechanical check: part 6 of [e2e/tier1/winget_scope_pins.sh](../e2e/tier1/winget_scope_pins.sh), item 49 of e2e/testing/10-wizard-toggle-parse-test.md. It sources the real `check_winget_scopes` and runs it against a stand-in `gh`, proven to be the one PATH finds, and two manifest fixtures, Bitwarden.Bitwarden 2026.11.0 cut down to the four keys the model reads and a made-up Vendor.Tool, for five cases.
+
+#### 10.393 The new --installer-type in the manual page read to batched_managers as a second package
+
+Status: introduced by this change, and fixed in it before anything shipped.
+
+Cause: [e2e/tier1/batched_managers.sh](../e2e/tier1/batched_managers.sh) counts every word after `winget install` that is neither an option nor the value of one as a package, and `--installer-type` was not among its options that take a value, so the type after it read as a second package.
+
+Effect: against the new docs/manual/windows/windows_manual_install.md, the batched_managers.sh of HEAD `bcb84ef` failed 22 of 43, one for each machine pin, for instance `docs/manual/windows/windows_manual_install.md:84 hands Bitwarden.Bitwarden nullsoft to one winget call`.
+
+How it was proven: run in the gate image on HEAD `bcb84ef` with only the new page laid over it.
+
+Fix: `--installer-type` is in `VALUE_OPTIONS` of batched_managers.sh. The fixed tree passed 22 of 22.
+
+Mechanical check: batched_managers itself, which still fails a real second package.
+
+#### 10.394 The change that wrote 10.391 ran git grep on a file outside the repository
+
+Status: introduced by this change, and reported to the owner here. A breach of the brief, which said to read output files with the Read tool only.
+
+Cause: to read the red Pester log, the agent ran `git grep --no-index` against that log in its own scratch folder.
+
+Effect: git refused with exit 128 and `is outside repository`, so nothing was read and nothing changed on the machine.
+
+How it was proven: the session's own record of every command.
+
+Fix: none needed on the machine. The log was read with the Read tool.
+
+Mechanical check: none can stop a command typed on the host.

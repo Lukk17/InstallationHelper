@@ -20,8 +20,8 @@
 #   2. the script decides what needs an elevated winget from the same installer types, and opens
 #      the same Syncthing ports and writes the same logon shortcut arguments as
 #      setup/windows/WindowsSoftware.ps1;
-#   3. the page carries the exact install command of every mapping, scope, source and version
-#      included, and no install command in its package tables names anything the mapping file does not;
+#   3. the page carries the exact install command of every mapping, scope, installer type, source and
+#      version included, and no install command in its package tables names anything the mapping file does not;
 #   4. every row whose install needs an elevated winget says so;
 # and, because setup/software.md drifted the same way, that every Windows command there names a
 # package the mapping file or setup/windows/WindowsCustomInstalls.ps1 installs;
@@ -76,6 +76,7 @@ while IFS= read -r line; do
         command="winget install -e --id ${package}"
         [[ -n "${source_name}" ]] && command+=" --source ${source_name}"
         [[ -n "${scope}" ]] && command+=" --scope ${scope}"
+        [[ -n "${kind}" ]] && command+=" --installer-type ${kind}"
         if [[ "${scope}" == "machine" ]] && grep -qxF "${kind}" <<<"${admin_types}"; then
             elevated_ids+=("${package}")
         fi
@@ -147,9 +148,9 @@ for command in "${expected_commands[@]}"; do
     grep -qF -- "\`${command}\`" "${MANUAL_MD}" || missing_rows+=("${command}")
 done
 if [[ ${#missing_rows[@]} -eq 0 ]]; then
-    pass "the page carries the exact install command of all ${#expected_commands[@]} mappings, scope, source and version included"
+    pass "the page carries the exact install command of all ${#expected_commands[@]} mappings, scope, installer type, source and version included"
 else
-    fail "the page is missing the install command of mappings, or gives it without the scope, source or version the mapping pins" \
+    fail "the page is missing the install command of mappings, or gives it without the scope, installer type, source or version the mapping pins" \
          "$(printf '%s | ' "${missing_rows[@]}")"
 fi
 
@@ -170,7 +171,7 @@ fi
 # the winget ids the mapping had left. A Windows command there must name a mapped package, or one
 # setup/windows/WindowsCustomInstalls.ps1 installs by id.
 declare -A known_package=()
-while IFS= read -r command; do known_package["${command##* }"]=1; done < <(printf '%s\n' "${expected_commands[@]}" | sed -E 's/ --(source|scope) [a-z]+//g; s/ --version [^ ]+ --pin$//')
+while IFS= read -r command; do known_package["${command##* }"]=1; done < <(printf '%s\n' "${expected_commands[@]}" | sed -E 's/ --(source|scope|installer-type) [a-z]+//g; s/ --version [^ ]+ --pin$//')
 while IFS= read -r package; do known_package["${package}"]=1; done < <(grep -oE "PackageId '[^']+'" "${REPO_ROOT}/setup/windows/WindowsCustomInstalls.ps1" | sed -E "s/PackageId '//; s/'$//")
 SOFTWARE_MD="${REPO_ROOT}/setup/software.md"
 unknown=()
@@ -186,7 +187,7 @@ fi
 # --- 4. the rows that need an elevated winget say so -----------------------------------------------
 unsaid=()
 for package in "${elevated_ids[@]}"; do
-    grep -qF 'elevated PowerShell' <<<"$(grep -F -- "--id ${package} --scope machine\`" "${MANUAL_MD}")" || unsaid+=("${package}")
+    grep -qF 'elevated PowerShell' <<<"$(grep -F -- "--id ${package} --scope machine --installer-type " "${MANUAL_MD}")" || unsaid+=("${package}")
 done
 if [[ ${#elevated_ids[@]} -eq 0 ]]; then
     fail "no mapping needs an elevated winget, which cannot be true while Syncthing is a machine-wide portable" "${MAPPING_YAML}"

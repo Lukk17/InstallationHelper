@@ -7,7 +7,9 @@ software_mapping:
   # of 2026-10-11: machine wherever a working machine-wide route exists, user only where none exists
   # or the vendor advises per user, with the reason written next to each user pin.
   #
-  # installer_type is the type winget selects for --scope machine, the third column of that list.
+  # installer_type is the type winget selects for --scope machine, the third column of that list,
+  # and setup/windows/WindowsSoftware.ps1 passes it to winget as --installer-type, so a type the
+  # manifest adds later cannot take its place (docs/regression_ledger.md 10.391).
   # msix, msstore, portable and font make winget refuse a machine install unless winget itself runs
   # elevated (winget-cli v1.29.380, DoesInstallerTypeRequireAdminForMachineScopeInstall), so for
   # those setup/windows/WindowsSoftware.ps1 runs winget in an elevated child. Every other type
@@ -138,7 +140,7 @@ software_mapping:
 
   # Productivity
   obsidian: { manager: "winget", package: "Obsidian.Obsidian", scope: "machine", installer_type: "nullsoft" }   # Manifest 1.14.4, read 2026-10-11: user (/currentuser) and machine (/allusers) nullsoft.
-  bitwarden: { manager: "winget", package: "Bitwarden.Bitwarden", scope: "machine", installer_type: "nullsoft" }   # Manifest 2026.9.1, read 2026-10-11: user and machine nullsoft, unscoped portable.
+  bitwarden: { manager: "winget", package: "Bitwarden.Bitwarden", scope: "machine", installer_type: "nullsoft" }   # Manifest 2026.11.0, read 2026-11-21: user and machine nullsoft, unscoped portable, user appx.
   keepassxc: { manager: "winget", package: "KeePassXCTeam.KeePassXC" }
   onlyoffice: { manager: "winget", package: "ONLYOFFICE.DesktopEditors" }
 

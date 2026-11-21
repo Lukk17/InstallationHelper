@@ -160,6 +160,7 @@ function Get-WingetArgument($p) {
     $arguments = @('install', '--exact', '--id', $p.Id, '--source', $(if ($p['Source']) { $p.Source } else { 'winget' }),
         '--silent', '--accept-source-agreements', '--accept-package-agreements', '--disable-interactivity')
     if ($p['Scope']) { $arguments += @('--scope', $p.Scope) }
+    if ($p['InstallerType']) { $arguments += @('--installer-type', $p.InstallerType) }
     return $arguments
 }
 
