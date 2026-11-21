@@ -34,6 +34,18 @@
 # because ansible_system and os_family stayed in the old pattern long after the conditions stopped
 # reading them and ih_family never reached it, docs/regression_ledger.md 10.384 and 10.385.
 #
+# A fact a task gets back from its module carries no ansible_ prefix at all. getent returns
+# getent_<database>, the dnf action pkg_mgr, and with the facts not injected each exists only as
+# ansible_facts['getent_group'] and so on, while set_fact and include_vars hand back variables, which
+# the strategy of ansible-core 2.21.5 stores as variables. GitHub run 44888888366 stopped on Debian,
+# Ubuntu, Pop!_OS, Arch and CachyOS with "'getent_group' is undefined", docs/regression_ledger.md
+# 10.389. So the static half resolves the module of every task with the plugin loader of the installed
+# ansible-core and takes the names of the facts it returns from the module's own RETURN documentation
+# under ansible_facts and from every dictionary of constant keys the module or its action plugin hands
+# back as ansible_facts, a <database> in a name standing for that argument of the task. It fails such a
+# name read as a variable of its own, through hostvars, through vars or through lookup('vars'), and it
+# runs its reader against a planted task file first and requires it to name exactly the planted reads.
+#
 # The runtime half runs ansible-playbook on this machine's own facts with the facts not injected,
 # which e2e/lib/common.sh sets for every check, so every lifted task any check runs reads them the way
 # a future ansible-core will. It first proves the setting is in force, ansible_env undefined and
@@ -41,7 +53,11 @@
 # common.sh taken away, keeps the facts from being injected too, because every run setup.sh starts reads
 # that file and no other. Then it renders non_root_user out of the shipped group_vars/all.yaml, then
 # requires every key the playbook reads through ansible_facts to be one this machine's facts carry, and
-# every top-level ansible_<fact> name the static half found to resolve, which it cannot.
+# every top-level ansible_<fact> name the static half found to resolve, which it cannot. A key a
+# getent task returns is no gathered fact, so a third play derives the OS names and loads os_dict
+# through the shipped tasks, runs every getent task of setup/ansible/ and e2e/tier3/ as written without
+# its when and become, requires each fact it returned to be in ansible_facts and no variable of its
+# own, and renders every expression of those folders that reads such a fact, which must render.
 
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 
@@ -58,7 +74,7 @@ cleanup() { rm -rf -- "${work_dir}"; }
 trap cleanup EXIT
 
 report_status=0
-report="$("${PYTHON}" - "${REPO_ROOT}" "${SELF}" "${work_dir}/reads.json" <<'PYEOF'
+report="$(ANSIBLE_DEPRECATION_WARNINGS=False "${PYTHON}" - "${REPO_ROOT}" "${SELF}" "${work_dir}/reads.json" <<'PYEOF'
 import ast
 import json
 import pathlib
@@ -82,6 +98,18 @@ if not MAPPED:
     print('FAIL MAGIC_VARIABLE_MAPPING of the installed ansible-core named no connection variable, so the '
           'allowed names cannot be read')
     sys.exit(0)
+try:
+    from ansible.playbook.task import Task
+    from ansible.plugins.loader import action_loader, init_plugin_loader, module_loader
+    init_plugin_loader()
+    TASK_KEYWORDS = set(getattr(Task, 'fattributes', None) or ())
+except ImportError:
+    TASK_KEYWORDS = set()
+if 'when' not in TASK_KEYWORDS:
+    print('FAIL the task keywords and the plugin loader of the installed ansible-core could not be read, so no '
+          'module of a task can be told apart from its keywords')
+    sys.exit(0)
+TASK_KEYWORDS |= {'block', 'rescue', 'always', 'local_action'}
 
 DOCUMENTED = {
     'ansible_check_mode', 'ansible_collection_name', 'ansible_config_file', 'ansible_dependent_role_names',
@@ -102,10 +130,148 @@ EXPRESSION = re.compile(r'\{\{.*?\}\}', re.S)
 FIXTURE_KEY = re.compile(r'''(["'])(ansible_[a-z0-9_]+)\1\s*:''')
 FIXTURE_EXTRA = re.compile(r'''(?:-e|--extra-vars)[\s=]+["']?(ansible_[a-z0-9_]+)=''')
 ENVIRONMENT = jinja2.Environment(extensions=['jinja2.ext.do', 'jinja2.ext.loopcontrols'])
+MODULE_KEY = re.compile(r'[a-z0-9_]+(\.[a-z0-9_]+)*')
+PLACEHOLDER = re.compile(r'<([a-z_]+)>')
+RETURN_DOC = re.compile(r'^RETURN\s*=\s*r?("""|\'\'\')(.*?)\1', re.S | re.M)
+SHIPPED = ('setup/ansible/', 'e2e/tier3/')
+LIFTED_MODULES = {'ansible.builtin.getent'}
+RETURNED_CACHE = {}
+
+
+class TaskLoader(yaml.SafeLoader):
+    pass
+
+
+TaskLoader.add_multi_constructor(
+    '!', lambda loader, suffix, node: loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode) else None)
 
 
 def is_fact_name(name):
     return name.startswith('ansible_') and name not in ALLOWED
+
+
+def plugin_source(loader, key):
+    context = loader.find_plugin_with_context(key)
+    if not context.resolved or not context.plugin_resolved_path:
+        return None, ''
+    return context.resolved_fqcn, pathlib.Path(context.plugin_resolved_path).read_text(encoding='utf-8', errors='replace')
+
+
+def literal_fact_keys(source):
+    """The constant keys of every dictionary a plugin hands back as ansible_facts."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    found = set()
+    for node in ast.walk(tree):
+        value = None
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant)
+                and target.slice.value == 'ansible_facts' for target in node.targets):
+            value = node.value
+        elif isinstance(node, ast.keyword) and node.arg == 'ansible_facts':
+            value = node.value
+        if isinstance(value, ast.Dict):
+            found.update(key.value for key in value.keys if isinstance(key, ast.Constant) and isinstance(key.value, str))
+    return found
+
+
+def returned_fact_names(key):
+    """(fully qualified name, names of the facts it returns) of the module a task key names, or None."""
+    if key not in RETURNED_CACHE:
+        fqcn, module_source = plugin_source(module_loader, key)
+        answer = None
+        if fqcn:
+            names = literal_fact_keys(module_source) | literal_fact_keys(plugin_source(action_loader, key)[1])
+            match = RETURN_DOC.search(module_source)
+            try:
+                documented = yaml.safe_load(match.group(2)) if match else None
+            except yaml.YAMLError:
+                documented = None
+            facts = documented.get('ansible_facts') if isinstance(documented, dict) else None
+            if isinstance(facts, dict) and isinstance(facts.get('contains'), dict):
+                names.update(facts['contains'])
+            answer = (fqcn, {name for name in names if not name.startswith('ansible_')})
+        RETURNED_CACHE[key] = answer
+    return RETURNED_CACHE[key]
+
+
+def returning_tasks(rel, text):
+    """Every task of one task file whose module returns facts, one entry per fact name it returns."""
+    found = []
+
+    def task_entries(task):
+        for key, arguments in task.items():
+            if not isinstance(key, str) or key in TASK_KEYWORDS or key.startswith('with_') \
+                    or not MODULE_KEY.fullmatch(key):
+                continue
+            answer = returned_fact_names(key)
+            if not answer:
+                continue
+            for name in sorted(answer[1]):
+                def argument(match):
+                    value = arguments.get(match.group(1)) if isinstance(arguments, dict) else None
+                    if isinstance(value, str) and '{{' not in value and '{%' not in value:
+                        return re.escape(value)
+                    return '[A-Za-z0-9_]+'
+                pattern = PLACEHOLDER.sub(argument, re.escape(name))
+                literal = None if '[A-Za-z0-9_]+' in pattern else re.sub(r'\\(.)', r'\1', pattern)
+                found.append({'file': rel, 'name': str(task.get('name', '')), 'fqcn': answer[0], 'module': key,
+                              'fact': name, 'pattern': pattern, 'literal': literal, 'task': task})
+
+    def walk(node):
+        if isinstance(node, list):
+            for item in node:
+                if isinstance(item, dict):
+                    task_entries(item)
+                walk(item)
+        elif isinstance(node, dict):
+            for value in node.values():
+                walk(value)
+
+    if VARIABLE_FILE.search(rel):
+        return found
+    try:
+        for document in yaml.load_all(text, Loader=TaskLoader):
+            walk(document)
+    except yaml.YAMLError:
+        pass
+    return found
+
+
+def returned_fact(name, returned):
+    return next((entry for entry in returned if re.fullmatch(entry['pattern'], name)), None)
+
+
+def returned_reads(tree, returned):
+    """(names read as variables, keys read through ansible_facts, other wrong reads) of returned facts."""
+    top, keys, other = [], [], []
+    for node in tree.find_all(nodes.Name):
+        entry = returned_fact(node.name, returned)
+        if entry and node.ctx == 'load':
+            top.append((node.name, entry))
+    for node in tree.find_all((nodes.Getitem, nodes.Getattr)):
+        key = const_text(node.arg) if isinstance(node, nodes.Getitem) else node.attr
+        entry = returned_fact(key, returned) if key is not None else None
+        if not entry:
+            continue
+        base = node.node
+        if isinstance(base, nodes.Name) and base.name == 'ansible_facts':
+            keys.append(key)
+        elif isinstance(base, nodes.Getitem) and isinstance(base.node, nodes.Name) and base.node.name == 'hostvars':
+            other.append('%s read through hostvars, a fact the %s task "%s" returns, where ansible_facts[%r] is meant'
+                         % (key, entry['fqcn'], entry['name'], key))
+        elif isinstance(base, nodes.Name) and base.name == 'vars':
+            other.append('%s read through vars, a fact the %s task "%s" returns, where ansible_facts[%r] is meant'
+                         % (key, entry['fqcn'], entry['name'], key))
+    for node in tree.find_all(nodes.Call):
+        if isinstance(node.node, nodes.Name) and node.node.name in ('lookup', 'query', 'q'):
+            arguments = [const_text(a) for a in node.args]
+            if arguments and arguments[0] in ('vars', 'ansible.builtin.vars'):
+                other += ["%s read through lookup('vars'), a fact a task returns, where ansible_facts[%r] is meant"
+                          % (a, a) for a in arguments[1:] if a and returned_fact(a, returned)]
+    return top, keys, other
 
 
 def const_text(node):
@@ -191,7 +357,7 @@ def read_yaml(rel, text, sink):
             read_template(rel, line, source, sink, strict=key != 'var')
 
 
-def read_template(rel, line, source, sink, strict):
+def read_template(rel, line, source, sink, strict, render=True):
     try:
         tree = ENVIRONMENT.parse(source)
     except jinja2.TemplateSyntaxError as error:
@@ -208,6 +374,16 @@ def read_template(rel, line, source, sink, strict):
         sink['problems'].append('%s:%d reads %s' % (rel, line, text))
     sink['keys'].update(keys)
     sink['fact_reads'] += len(keys)
+    returned_top, returned_keys, returned_other = returned_reads(tree, sink['returned'])
+    for name, entry in returned_top:
+        sink['problems'].append('%s:%d reads %s, a fact the %s task "%s" of %s returns, which is no variable of '
+                                'its own once facts are not injected, where ansible_facts[%r] is meant'
+                                % (rel, line, name, entry['fqcn'], entry['name'], entry['file'], name))
+    for text in returned_other:
+        sink['problems'].append('%s:%d reads %s' % (rel, line, text))
+    sink['returned_keys'].update(returned_keys)
+    if render and rel.startswith(SHIPPED) and (returned_top or returned_keys or returned_other):
+        sink['returned_reads'].append({'loc': '%s:%d' % (rel, line), 'source': source})
 
 
 def read_fixture(rel, text, sink):
@@ -219,11 +395,15 @@ def read_fixture(rel, text, sink):
                                         'no ansible-core defines once facts are not injected'
                                         % (rel, text.count('\n', 0, match.start()) + 1, name))
     for match in EXPRESSION.finditer(text):
-        read_template(rel, text.count('\n', 0, match.start()) + 1, match.group(), sink, strict=False)
+        read_template(rel, text.count('\n', 0, match.start()) + 1, match.group(), sink, strict=False, render=False)
 
 
-def new_sink():
-    return {'problems': [], 'top': set(), 'keys': set(), 'expressions': 0, 'fact_reads': 0, 'conditions': []}
+def new_sink(returned=()):
+    unique = {}
+    for entry in returned:
+        unique.setdefault(entry['pattern'], entry)
+    return {'problems': [], 'top': set(), 'keys': set(), 'expressions': 0, 'fact_reads': 0, 'conditions': [],
+            'returned': list(unique.values()), 'returned_keys': set(), 'returned_reads': []}
 
 
 PLANTED_YAML = r"""
@@ -275,25 +455,71 @@ if planted_conditions != ["ansible_system == 'Linux'", "ansible_facts['system'] 
           'collect the one written as a string and the one written as a list' % planted_conditions)
     sys.exit(0)
 
-sink = new_sink()
+PLANTED_RETURNING = r"""
+- name: planted group lookup
+  ansible.builtin.getent:
+    database: group
+    key: root
+- name: planted lookup of a database a variable names
+  getent:
+    database: "{{ planted_database }}"
+- name: planted install, whose action reports the package manager
+  ansible.builtin.dnf:
+    name: planted
+- name: planted variable, which set_fact keeps a variable
+  ansible.builtin.set_fact:
+    planted_variable: true
+- name: planted reads
+  ansible.builtin.debug:
+    msg: >-
+      {{ getent_group.root }} {{ ansible_facts['getent_group'].root }} {{ planted_variable }}
+      {{ hostvars[inventory_hostname]['getent_shadow'] }} {{ ansible_facts.getent_passwd }}
+  when: pkg_mgr == 'dnf'
+"""
+planted_returning = returning_tasks('e2e/tier3/planted_returning.yaml', PLANTED_RETURNING)
+planted_facts = sorted((entry['fqcn'], entry['fact'], entry['literal'] or entry['pattern']) for entry in planted_returning)
+wanted_facts = [('ansible.builtin.dnf', 'pkg_mgr', 'pkg_mgr'), ('ansible.builtin.getent', 'getent_<database>', 'getent_[A-Za-z0-9_]+'),
+                ('ansible.builtin.getent', 'getent_<database>', 'getent_group')]
+if planted_facts != wanted_facts:
+    print('FAIL the reader, run against a planted task file, found the returned facts %r where it must find exactly %r, '
+          'and none for set_fact' % (planted_facts, wanted_facts))
+    sys.exit(0)
+planted = new_sink(planted_returning)
+read_yaml('e2e/tier3/planted_returning.yaml', PLANTED_RETURNING, planted)
+wanted = ['reads getent_group, a fact the ansible.builtin.getent task', 'getent_shadow read through hostvars',
+          'reads pkg_mgr, a fact the ansible.builtin.dnf task']
+named = [next((p for p in planted['problems'] if w in p), None) for w in wanted]
+if len(planted['problems']) != len(wanted) or None in named or planted['returned_keys'] != {'getent_group', 'getent_passwd'} \
+        or len(planted['returned_reads']) != 2:
+    print('FAIL the reader, run against a planted task file, named %d reads of a returned fact where it must name exactly '
+          'the %d planted ones, found the keys %s through ansible_facts where it must find getent_group and getent_passwd, '
+          'and kept %d reads to render where it must keep 2: %s'
+          % (len(planted['problems']), len(wanted), sorted(planted['returned_keys']), len(planted['returned_reads']),
+             ' | '.join(planted['problems']) or 'none'))
+    sys.exit(0)
+
 files = 0
+texts = []
 roots = [REPO / 'setup' / 'ansible', REPO / 'e2e' / 'tier1', REPO / 'e2e' / 'tier3']
 for root in roots:
     for path in sorted(root.rglob('*')):
-        if not path.is_file() or path.suffix not in ('.yaml', '.yml', '.j2'):
-            continue
-        rel = path.relative_to(REPO).as_posix()
-        files += 1
-        text = path.read_text(encoding='utf-8')
-        if path.suffix == '.j2':
-            read_template(rel, 1, text, sink, strict=True)
-            continue
-        try:
-            read_yaml(rel, text, sink)
-        except yaml.YAMLError as error:
-            sink['problems'].append('%s does not parse as YAML: %s' % (rel, error))
+        if path.is_file() and path.suffix in ('.yaml', '.yml', '.j2'):
+            texts.append((path, path.relative_to(REPO).as_posix(), path.read_text(encoding='utf-8')))
+returning = [entry for path, rel, text in texts if path.suffix != '.j2' for entry in returning_tasks(rel, text)]
+sink = new_sink(returning)
+for path, rel, text in texts:
+    files += 1
+    if path.suffix == '.j2':
+        read_template(rel, 1, text, sink, strict=True)
+        continue
+    try:
+        read_yaml(rel, text, sink)
+    except yaml.YAMLError as error:
+        sink['problems'].append('%s does not parse as YAML: %s' % (rel, error))
 
-shipped_keys, shipped_reads = set(sink['keys']), sink['fact_reads']
+lifted = [entry for entry in returning if entry['fqcn'] in LIFTED_MODULES and entry['file'].startswith(SHIPPED)]
+shipped_keys = {key for key in sink['keys'] if not returned_fact(key, lifted)}
+shipped_reads = sink['fact_reads']
 fixtures = sorted((REPO / 'e2e' / 'lib').glob('*.py')) + sorted((REPO / 'e2e' / 'tier1').rglob('*.sh')) \
     + sorted((REPO / 'e2e' / 'tier1').rglob('*.py'))
 for path in fixtures:
@@ -302,15 +528,18 @@ for path in fixtures:
     files += 1
     read_fixture(path.relative_to(REPO).as_posix(), path.read_text(encoding='utf-8'), sink)
 
-if files < 100 or shipped_reads < 100:
-    print('FAIL the reader read %d files and %d reads of ansible_facts, fewer than it was written against, so '
-          'nothing is proven' % (files, shipped_reads))
+if files < 100 or shipped_reads < 100 or len(lifted) < 2 or len(sink['returned_reads']) < 2:
+    print('FAIL the reader read %d files, %d reads of ansible_facts, %d getent tasks under %s and %d reads of the facts '
+          'they return, fewer than it was written against, so nothing is proven'
+          % (files, shipped_reads, len(lifted), ' and '.join(SHIPPED), len(sink['returned_reads'])))
     sys.exit(0)
 for problem in sink['problems']:
     print('FAIL %s' % problem)
 if not sink['problems']:
-    print('OK the %d Jinja expressions of the %d files read name no top-level fact, read %d facts through '
-          'ansible_facts, and the reader named the %d planted reads' % (sink['expressions'], files, shipped_reads, len(wanted)))
+    print('OK the %d Jinja expressions of the %d files read name no top-level fact and no fact a task returns, read '
+          '%d facts through ansible_facts, %d of them facts the %d tasks whose module returns facts get back, and the '
+          'reader named the planted reads' % (sink['expressions'], files, shipped_reads, len(sink['returned_keys']),
+                                              len({id(entry['task']) for entry in returning})))
 
 CALLBACK = 'setup/ansible/callback_plugins/dual_logger.py'
 DERIVATION = 'setup/ansible/tasks/derive_os_facts.yaml'
@@ -338,7 +567,7 @@ for text in shipped_conditions:
     except jinja2.TemplateSyntaxError:
         continue
     condition_names.update(node.name for node in tree.find_all(nodes.Name))
-    condition_keys.update(expression_reads(tree)[1])
+    condition_keys.update(key for key in expression_reads(tree)[1] if not returned_fact(key, returning))
 if set(declared) != {'OS_VARIABLES', 'OS_FACT_KEYS'}:
     print('CALLBACK_FAIL %s does not declare both OS_VARIABLES and OS_FACT_KEYS as frozenset({...}) of names, so the '
           'names it hides a skip by cannot be read: found %s' % (CALLBACK, sorted(declared) or 'neither'))
@@ -367,6 +596,32 @@ else:
               'conditions read' % (len(os_variables), len(os_keys), CALLBACK, DERIVATION, len(shipped_conditions)))
 READS_OUT.write_text(json.dumps({'ih_fact_keys': sorted(shipped_keys | {'env'}),
                                  'ih_top_level_names': sorted(sink['top'])}), encoding='utf-8')
+
+ANSIBLE_DIR = REPO / 'setup' / 'ansible'
+WORK = READS_OUT.parent
+(WORK / 'vars').symlink_to(ANSIBLE_DIR / 'vars')
+lifted_tasks = list({id(entry['task']): entry for entry in lifted}.values())
+facts_returned = sorted({entry['literal'] for entry in lifted if entry['literal']})
+tasks = [{'name': 'Derive the OS names the way a run does', 'ansible.builtin.include_tasks': str(ANSIBLE_DIR / 'tasks' / 'derive_os_facts.yaml')},
+         {'name': 'Load os_dict the way a run does', 'ansible.builtin.include_tasks': str(ANSIBLE_DIR / 'tasks' / 'load_os_dict.yaml')}]
+tasks += [{'name': 'Lifted from %s: %s' % (entry['file'], entry['name']), entry['module']: entry['task'][entry['module']]}
+          for entry in lifted_tasks]
+tasks += [{'name': 'Ask where %s is' % name, 'ansible.builtin.debug': {
+    'msg': "{{ 'IH_RETURNED' ~ '_FACT' }} %s top={{ 'defined' if lookup('ansible.builtin.vars', '%s', default='IH_ABSENT') "
+           "!= 'IH_ABSENT' else 'undefined' }} facts={{ 'defined' if '%s' in ansible_facts else 'undefined' }}"
+           % (name, name, name)}} for name in facts_returned]
+tasks += [{'name': 'Render the read at %s' % read['loc'],
+           'block': [{'name': 'Render %s' % read['loc'],
+                      'ansible.builtin.debug': {'msg': "{{ 'IH_RETURNED' ~ '_READ' }} %s %s" % (read['loc'], read['source'])}}],
+           'rescue': [{'name': 'Report the read at %s that does not render' % read['loc'],
+                       'ansible.builtin.debug': {'msg': "{{ 'IH_RETURNED' ~ '_READ_FAILED' }} %s "
+                                                        "{{ ansible_failed_result.msg | default('') }}" % read['loc']}}]}
+          for read in sink['returned_reads']]
+tasks.append({'name': 'Say how many answers the shell must find', 'ansible.builtin.debug': {
+    'msg': "{{ 'IH_RETURNED' ~ '_EXPECT' }} tasks=%d facts=%d reads=%d" % (len(lifted_tasks), len(facts_returned), len(sink['returned_reads']))}})
+(WORK / 'returned_play.yaml').write_text(json.dumps([{
+    'hosts': 'localhost', 'connection': 'local', 'gather_facts': True,
+    'vars_files': [str(ANSIBLE_DIR / 'group_vars' / 'all.yaml')], 'tasks': tasks}], default=str), encoding='utf-8')
 PYEOF
 )" || report_status=$?
 assert_python_ran "${report_status}" "${LABEL}"
@@ -490,6 +745,47 @@ if [[ ${#undefined_reads[@]} -eq 0 ]]; then
 else
     fail "every top-level name the playbook and the fixtures read resolves with the facts not injected" \
          "undefined: ${undefined_reads[*]}, so every task reading one stops the play once ansible-core turns INJECT_FACTS_AS_VARS off"
+fi
+
+returned_status=0
+returned_out="$(ANSIBLE_STDOUT_CALLBACK=default ANSIBLE_FORCE_COLOR=0 \
+    ansible-playbook -i localhost, "${work_dir}/returned_play.yaml" 2>&1)" || returned_status=$?
+expected="$(grep -oE 'IH_RETURNED_EXPECT tasks=[0-9]+ facts=[0-9]+ reads=[0-9]+' <<<"${returned_out}" | sed -n 1p || true)"
+if [[ ${returned_status} -ne 0 || -z "${expected}" ]]; then
+    fail "the play that runs every shipped getent task and renders every read of the facts it returns finished" \
+         "ansible-playbook exited ${returned_status}: $(grep -E 'fatal:|ERROR|undefined' <<<"${returned_out}" | sed -n 1,3p | tr '\n' ' ')"
+    finish "${LABEL}"
+fi
+read -r _ want_tasks want_facts want_reads <<<"${expected}"
+want_tasks="${want_tasks#tasks=}" want_facts="${want_facts#facts=}" want_reads="${want_reads#reads=}"
+
+mapfile -t fact_answers < <(grep -oE 'IH_RETURNED_FACT [a-z0-9_]+ top=[a-z]+ facts=[a-z]+' <<<"${returned_out}" | sort -u)
+injected=()
+for entry in "${fact_answers[@]}"; do
+    read -r _ name top facts <<<"${entry}"
+    [[ "${top}" == top=undefined && "${facts}" == facts=defined ]] || injected+=("${name} ${top} ${facts}")
+done
+if [[ ${#fact_answers[@]} -ne ${want_facts} || ${want_facts} -lt 1 ]]; then
+    fail "the play asked where every fact the ${want_tasks} lifted getent tasks return is" \
+         "it answered ${#fact_answers[@]} of ${want_facts} facts"
+elif [[ ${#injected[@]} -eq 0 ]]; then
+    pass "after the ${want_tasks} getent tasks of setup/ansible/ and e2e/tier3/ ran as written, each of the ${want_facts} facts they return is in ansible_facts and no variable of its own"
+else
+    fail "a fact a getent task returns is only in ansible_facts with the facts not injected" \
+         "found: ${injected[*]}"
+fi
+
+mapfile -t rendered < <(grep -oE 'IH_RETURNED_READ [^ ]+:[0-9]+ ' <<<"${returned_out}" | sort -u)
+mapfile -t unrendered < <(grep -oE 'IH_RETURNED_READ_FAILED [^ ]+:[0-9]+ [^"]*' <<<"${returned_out}" | sort -u)
+for entry in "${unrendered[@]}"; do
+    read -r _ location message <<<"${entry}"
+    fail "every read of a fact a getent task returns renders with the facts not injected" "${location}: ${message}"
+done
+if [[ $(( ${#rendered[@]} + ${#unrendered[@]} )) -ne ${want_reads} ]]; then
+    fail "the play rendered every read of a fact a getent task returns" \
+         "it answered for $(( ${#rendered[@]} + ${#unrendered[@]} )) of ${want_reads} reads"
+elif [[ ${#unrendered[@]} -eq 0 ]]; then
+    pass "every one of the ${want_reads} reads under setup/ansible/ and e2e/tier3/ of a fact a getent task returns renders after that task, with the facts not injected"
 fi
 
 finish "${LABEL}"

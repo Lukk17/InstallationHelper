@@ -652,7 +652,7 @@
   become: true
   become_user: "{{ non_root_user }}"
   environment:
-    XDG_RUNTIME_DIR: "/run/user/{{ getent_passwd[non_root_user][1] }}"
+    XDG_RUNTIME_DIR: "/run/user/{{ ansible_facts['getent_passwd'][non_root_user][1] }}"
   when:
     - ansible_facts['system'] == 'Linux'
     - install_syncthing | default(false) | bool
@@ -715,7 +715,7 @@
     - install_openrazer | default(false) | bool
     - "'openrazer' not in unavailable_repositories | default({})"
     - os_dict.openrazer_device_group is defined
-    - getent_group[os_dict.openrazer_device_group] is none
+    - ansible_facts['getent_group'][os_dict.openrazer_device_group] is none
 
 - name: Add the non-root user to the OpenRazer device group
   ansible.builtin.user:
