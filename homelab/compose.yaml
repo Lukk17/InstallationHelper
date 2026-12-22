@@ -250,3 +250,46 @@ services:
     volumes:
       - ./telegraf/telegraf.conf:/etc/telegraf/telegraf.conf:ro
       - /opt/docker-stack/syncthing/data/network-watch:/network-watch
+
+  camera-recorder:
+    image: camera-recorder:1.2.0
+    pull_policy: never
+    container_name: camera-recorder
+    restart: unless-stopped
+    logging: *default-logging
+    mem_limit: 1g
+    user: "1000:1000"
+    stop_grace_period: 30s
+    environment:
+      - TZ=Europe/Warsaw
+      - CAMERAS=reolink tapo
+      - "REMOTE_FOLDER=camera-gdrive:"
+      - NONSTOP_KEEP_FILES=144
+      - EVENTS_MAX_AGE=21d
+      - REOLINK_CAMERA_HOST=192.168.1.202
+      - REOLINK_CAMERA_RTSP_PATH=Preview_01_main
+      - REOLINK_CAMERA_USER=${CAMERA_USER:?set CAMERA_USER in /opt/docker-stack/.env}
+      - REOLINK_CAMERA_PASS=${CAMERA_PASS:?set CAMERA_PASS in /opt/docker-stack/.env}
+      - REOLINK_NONSTOP_FOLDER=nonstop/reolink
+      - REOLINK_EVENTS_NAME_PREFIX=Reolink indoor
+      - REOLINK_RECEIVE_EVENTS=yes
+      - REOLINK_CAMERA_FTP_USER=${CAMERA_FTP_USER:?set CAMERA_FTP_USER in /opt/docker-stack/.env}
+      - REOLINK_CAMERA_FTP_PASS=${CAMERA_FTP_PASS:?set CAMERA_FTP_PASS in /opt/docker-stack/.env}
+      - REOLINK_FTP_PUBLIC_IP=192.168.1.12
+      - TAPO_CAMERA_HOST=192.168.1.203
+      - TAPO_CAMERA_RTSP_PATH=stream1
+      - TAPO_CAMERA_USER=${TAPO_USER:?set TAPO_USER in /opt/docker-stack/.env}
+      - TAPO_CAMERA_PASS=${TAPO_PASS:?set TAPO_PASS in /opt/docker-stack/.env}
+      - TAPO_NONSTOP_FOLDER=nonstop/tapo
+      - TAPO_EVENTS_NAME_PREFIX=Tapo indoor
+      - TAPO_RECEIVE_EVENTS=no
+      - TAPO_AUDIO_CODEC=aac
+      - LIVE_PICTURE_CAMERA=tapo
+    ports:
+      - "21:21/tcp"
+      - "8554:8554/tcp"
+      - "30000-30009:30000-30009/tcp"
+    volumes:
+      - /opt/docker-stack/camera-recorder/config:/config/rclone
+      - /opt/docker-stack/camera-recorder/cache:/cache
+      - /opt/docker-stack/camera-recorder/spool:/spool
