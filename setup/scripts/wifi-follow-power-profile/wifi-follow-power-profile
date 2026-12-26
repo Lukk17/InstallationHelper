@@ -1,0 +1,74 @@
+#!/usr/bin/bash
+set -euo pipefail
+IFS=$'\n\t'
+export LC_ALL=C
+
+readonly BUS_NAME=net.hadess.PowerProfiles
+readonly OBJECT_PATH=/net/hadess/PowerProfiles
+
+usage() {
+    echo "Usage: wifi-follow-power-profile apply|watch|--help"
+}
+
+require_commands() {
+    local command
+    for command in busctl gdbus iw; do
+        if ! command -v "$command" >/dev/null; then
+            echo "ERROR: $command is not installed" >&2
+            return 1
+        fi
+    done
+}
+
+apply() {
+    local profile state key interface
+    profile=$(busctl --system --timeout=5 get-property "$BUS_NAME" "$OBJECT_PATH" "$BUS_NAME" ActiveProfile)
+    case "$profile" in
+        's "power-saver"') state=on ;;
+        's "balanced"' | 's "performance"') state=off ;;
+        *)
+            echo "unknown power profile: $profile, Wi-Fi left unchanged" >&2
+            return 0
+            ;;
+    esac
+    while IFS=$' \t' read -r key interface; do
+        if [[ "$key" != Interface ]]; then
+            continue
+        fi
+        if iw dev "$interface" set power_save "$state"; then
+            echo "$interface: Wi-Fi power saving $state"
+        else
+            echo "ERROR: $interface: could not turn Wi-Fi power saving $state" >&2
+        fi
+    done < <(iw dev)
+}
+
+watch() {
+    local line
+    exec 3< <(exec gdbus monitor --system --dest "$BUS_NAME" --object-path "$OBJECT_PATH")
+    listener=$!
+    trap 'kill "$listener" 2>/dev/null || true' EXIT
+    while read -r line <&3; do
+        case "$line" in
+            *" is owned by "* | *"'ActiveProfile'"*) apply ;;
+        esac
+    done
+    echo "ERROR: the power profile listener ended" >&2
+    return 1
+}
+
+main() {
+    case "${1:-}" in
+        apply | watch)
+            require_commands
+            "$1"
+            ;;
+        -h | --help) usage ;;
+        *)
+            usage >&2
+            return 2
+            ;;
+    esac
+}
+
+main "$@"

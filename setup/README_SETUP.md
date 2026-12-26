@@ -553,6 +553,87 @@ committing it. Importing a profile with `konsave -i` also copies the themes, ico
 section over the files of the same name. Run by hand, neither command keeps a copy. When the playbook applies the
 profile it backs up every file of both sections first, as "Configuration file backup" above describes. konsave reports its own errors as a `Konsave: ` line and still exits 0, so the playbook fails the run on any such line that is not one of its progress lines, rather than passing with a profile half applied. `konsave -i` also refuses a profile whose name it has stored already, with `Konsave: A profile with this name already exists` and exit 0, so on every run after the first the playbook backs up the copy stored in `~/.config/konsave/profiles/lukk_desktop_profile`, a profile of that name you saved with `konsave -s` included, removes it with `konsave -r lukk_desktop_profile` and imports the profile fresh. Until 2026-11-14 a second run applied the stored copy and never copied the export section again.
 
+#### Wi-Fi power saving follows the power profile
+
+---
+
+Power Save in the Plasma power switch turns Wi-Fi power saving on, Balanced and Performance turn it off. A systemd service listens for profile changes, and a NetworkManager dispatcher script applies the setting again after each Wi-Fi connect. The playbook does not install this, it is a manual step.
+
+It needs:
+
+- `power-profiles-daemon`, which holds the active profile.
+- NetworkManager, which runs the dispatcher script.
+- systemd, and Bash at `/usr/bin/bash`.
+- The commands `busctl`, `gdbus` and `iw`. The script stops with an error when one of them is missing.
+
+The three files are in [scripts/wifi-follow-power-profile/](scripts/wifi-follow-power-profile/). Run the install commands from the repository root.
+
+Install the script:
+
+```bash
+sudo install -m 755 setup/scripts/wifi-follow-power-profile/wifi-follow-power-profile /usr/local/bin/
+```
+
+Install the service:
+
+```bash
+sudo install -m 644 setup/scripts/wifi-follow-power-profile/wifi-follow-power-profile.service /etc/systemd/system/
+```
+
+Install the dispatcher script:
+
+```bash
+sudo install -m 755 setup/scripts/wifi-follow-power-profile/90-wifi-power-profile /etc/NetworkManager/dispatcher.d/
+```
+
+Load the new service:
+
+```bash
+sudo systemctl daemon-reload
+```
+
+Start it now and at every boot:
+
+```bash
+sudo systemctl enable --now wifi-follow-power-profile.service
+```
+
+To check it, find the name of the Wi-Fi interface:
+
+```bash
+iw dev
+```
+
+Read the setting, with your interface name in place of `wlan0`, then switch the profile and read it again:
+
+```bash
+iw dev wlan0 get power_save
+```
+
+Read what the service did since boot:
+
+```bash
+journalctl -b -u wifi-follow-power-profile.service
+```
+
+To undo it, stop the service:
+
+```bash
+sudo systemctl disable --now wifi-follow-power-profile.service
+```
+
+Remove the three files:
+
+```bash
+sudo rm /usr/local/bin/wifi-follow-power-profile /etc/systemd/system/wifi-follow-power-profile.service /etc/NetworkManager/dispatcher.d/90-wifi-power-profile
+```
+
+Make systemd forget the service:
+
+```bash
+sudo systemctl daemon-reload
+```
+
 ### Complex roles
 
 ---

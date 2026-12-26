@@ -1,0 +1,6 @@
+#!/usr/bin/bash
+set -euo pipefail
+
+if [[ "${2:-}" == up && -d "/sys/class/net/${1:-}/phy80211" ]]; then
+    exec /usr/local/bin/wifi-follow-power-profile apply
+fi
